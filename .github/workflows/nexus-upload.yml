@@ -5,7 +5,8 @@ name: Upload to Nexus Mods
 # dist/OStimNavigationKeys-<version>.zip. This workflow:
 #   1. checks the zip holds the DLL and the GPL text,
 #   2. creates the GitHub release v<version> with the zip attached, unless it exists,
-#   3. uploads the zip to Nexus as a new version of the Part 2 file (the OStim DLL), with the changelog.
+#   3. uploads the zip to Nexus as a new version of the Part 2 file (the OStim DLL), with the changelog,
+#      sets the mod page version to the same version and archives the previous DLL.
 #
 # Needs, in the "nexus" environment (Settings -> Environments -> nexus):
 #   secret   NEXUSMODS_API_KEY  - personal API key from nexusmods.com/settings/api-keys
@@ -24,6 +25,16 @@ on:
         description: "File name shown on Nexus"
         required: false
         default: ""
+      update_mod_version:
+        description: "Set the mod page version to this version"
+        type: boolean
+        required: false
+        default: true
+      archive_previous:
+        description: "Archive the previous version of the Part 2 file"
+        type: boolean
+        required: false
+        default: true
 
 permissions:
   contents: write
@@ -100,4 +111,5 @@ jobs:
           version: ${{ inputs.version }}
           mod_id: '7318624447051'
           changelog: ${{ steps.log.outputs.text }}
-          update_mod_version: false
+          update_mod_version: ${{ inputs.update_mod_version }}
+          archive_existing_version: ${{ inputs.archive_previous }}

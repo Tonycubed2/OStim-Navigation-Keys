@@ -1,0 +1,70 @@
+name: Upload Part 1 to Nexus Mods
+
+# Manual: Actions tab -> "Upload Part 1 to Nexus Mods" -> Run workflow.
+# Uploads dist/part1/OSTIM_Navigation_Keys-<version>.7z (the MCM, esp and OControlExt scripts)
+# as a new version of the Part 1 file on Nexus. Nothing is built here.
+#
+# Needs, in the "nexus" environment: secret NEXUSMODS_API_KEY
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Part 1 version (e.g. 2.0): uploads dist/part1/OSTIM_Navigation_Keys-<version>.7z"
+        required: true
+        default: "2.0"
+      changelog:
+        description: "Changelog text (plain text; use ' | ' to separate lines)"
+        required: false
+        default: ""
+      display_name:
+        description: "File name shown on Nexus"
+        required: false
+        default: "OSTIM Navigation Keys - Part 1"
+
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    environment: nexus
+    steps:
+      - name: Check settings
+        env:
+          HAS_KEY: ${{ secrets.NEXUSMODS_API_KEY != '' }}
+        run: |
+          if [ "$HAS_KEY" != "true" ]; then echo "::error::Secret NEXUSMODS_API_KEY is missing in the nexus environment"; exit 1; fi
+
+      - name: Check out main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Make sure the archive is there
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          f="dist/part1/OSTIM_Navigation_Keys-$VERSION.7z"
+          if [ ! -f "$f" ]; then echo "::error::$f is not in the repository"; exit 1; fi
+          cp "$f" OSTIM_Navigation_Keys.7z
+
+      - name: Format changelog
+        id: log
+        env:
+          TEXT: ${{ inputs.changelog }}
+        run: |
+          {
+            echo "text<<CHANGELOG_EOF"
+            printf '%s\n' "$TEXT" | sed 's/ | /\n/g'
+            echo "CHANGELOG_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload to Nexus Mods
+        uses: Nexus-Mods/upload-action@main
+        with:
+          api_key: ${{ secrets.NEXUSMODS_API_KEY }}
+          file_id: '7201384'
+          filename: OSTIM_Navigation_Keys.7z
+          display_name: ${{ inputs.display_name }}
+          version: ${{ inputs.version }}
+          mod_id: '7318624447051'
+          changelog: ${{ steps.log.outputs.text }}
+          update_mod_version: false

@@ -1,0 +1,602 @@
+From 644d42998135222d806273ebbea1757db6b6f725 Mon Sep 17 00:00:00 2001
+From: t <t@t>
+Date: Fri, 27 Nov 2026 23:05:57 -0500
+Subject: [PATCH] Navigation keys + fixes
+
+---
+ skse/CMakeLists.txt                           |   2 +-
+ skse/src/Core/Thread.cpp                      |   6 +-
+ skse/src/Core/ThreadStarter/ThreadStarter.cpp |  19 ++-
+ skse/src/Events/EventListener.cpp             | 116 +++++++++++++---
+ skse/src/GameAPI/GameActor.h                  |  15 +-
+ skse/src/Papyrus/Papyrus.cpp                  |   2 +
+ skse/src/Papyrus/PapyrusControl.h             |   5 +-
+ skse/src/Papyrus/PapyrusExtendedControl.h     |  58 ++++++++
+ skse/src/UI/Align/AlignMenu.cpp               |  30 +++-
+ skse/src/Util/ArrowOverride.cpp               | 128 ++++++++++++++++++
+ skse/src/Util/ArrowOverride.h                 |  23 ++++
+ 11 files changed, 374 insertions(+), 30 deletions(-)
+ create mode 100755 skse/src/Papyrus/PapyrusExtendedControl.h
+ create mode 100755 skse/src/Util/ArrowOverride.cpp
+ create mode 100755 skse/src/Util/ArrowOverride.h
+
+diff --git a/skse/CMakeLists.txt b/skse/CMakeLists.txt
+index b8ac513..ffc48d9 100644
+--- a/skse/CMakeLists.txt
++++ b/skse/CMakeLists.txt
+@@ -61,7 +61,7 @@ include(FetchContent)
+ 
+ set(ENABLE_SKYRIM_SE ON CACHE BOOL " " FORCE)
+ set(ENABLE_SKYRIM_AE ON CACHE BOOL " " FORCE)
+-set(ENABLE_SKYRIM_VR ON CACHE BOOL " " FORCE)
++set(ENABLE_SKYRIM_VR OFF CACHE BOOL " " FORCE)
+ set(BUILD_TESTS OFF CACHE BOOL " " FORCE)
+ 
+ add_subdirectory("$ENV{COMMONLIB_SSE_FOLDER}" ${CMAKE_CURRENT_BINARY_DIR}/_deps/clib-build)
+diff --git a/skse/src/Core/Thread.cpp b/skse/src/Core/Thread.cpp
+index 429a2a2..3ed78d5 100644
+--- a/skse/src/Core/Thread.cpp
++++ b/skse/src/Core/Thread.cpp
+@@ -416,7 +416,11 @@ namespace Threading {
+         }
+ 
+         for (auto& actor : m_actors) {
+-            if (actor.second.getActor().isInCombat() || actor.second.getActor().isDead()) {
++            GameAPI::GameActor gameActor = actor.second.getActor();
++            if (gameActor.isDead()) {
++                logger::error(
++                    "thread {} stopped by loop() safety check: actor='{}' isDead",
++                    m_threadId, gameActor.getName());
+                 stop();
+                 return;
+             }
+diff --git a/skse/src/Core/ThreadStarter/ThreadStarter.cpp b/skse/src/Core/ThreadStarter/ThreadStarter.cpp
+index edadf7b..cbae08e 100644
+--- a/skse/src/Core/ThreadStarter/ThreadStarter.cpp
++++ b/skse/src/Core/ThreadStarter/ThreadStarter.cpp
+@@ -4,6 +4,8 @@
+ #include "PlayerThreadStarter.h"
+ 
+ #include "Core/Core.h"
++#include "Core/ThreadManager.h"
++#include "ActorProperties/ActorPropertyTable.h"
+ 
+ #include "Furniture/Furniture.h"
+ #include "GameAPI/Game.h"
+@@ -21,7 +23,22 @@ namespace Threading {
+ 
+         for (GameAPI::GameActor actor : params.actors) {
+             if (!isEligible(actor)) {
+-                GameAPI::Game::notification("actor " + actor.getName() + " is not eligible for OStim");
++                std::string reason = "unknown";
++                if (actor.isDisabled()) {
++                    reason = "disabled";
++                } else if (actor.isDeleted()) {
++                    reason = "deleted";
++                } else if (actor.isChild()) {
++                    reason = "child";
++                } else if (actor.isDead()) {
++                    reason = "dead";
++                } else if (ActorProperties::ActorPropertyTable::getActorType(actor) == "") {
++                    reason = "actor type is empty";
++                } else if (ThreadManager::GetSingleton()->findActor(actor)) {
++                    reason = "already registered in an OStim thread";
++                }
++                logger::error("OStim eligibility reject: actor='{}' reason='{}'", actor.getName(), reason);
++                GameAPI::Game::notification("OStim rejected " + actor.getName() + ": " + reason);
+                 return -1;
+             }
+ 
+diff --git a/skse/src/Events/EventListener.cpp b/skse/src/Events/EventListener.cpp
+index 796ffd3..c2be60f 100644
+--- a/skse/src/Events/EventListener.cpp
++++ b/skse/src/Events/EventListener.cpp
+@@ -13,10 +13,66 @@
+ #include "SexToys/ToyTable.h"
+ #include "UI/Align/AlignMenu.h"
+ #include "UI/UIState.h"
++#include "Util/ArrowOverride.h"
+ #include "Util/Globals.h"
+ #include "Util/MathUtil.h"
+ #include "Util.h"
+ 
++namespace
++{
++    bool IsOStimMenuBlockingSceneStart()
++    {
++        if (!Threading::ThreadManager::GetSingleton()->playerThreadRunning()) {
++            return false;
++        }
++
++        const auto uiState = UI::UIState::GetSingleton();
++        if (!uiState) {
++            return false;
++        }
++
++        const auto activeMenu = uiState->GetActiveMenu();
++        return activeMenu == UI::MenuType::kSceneMenu ||
++               activeMenu == UI::MenuType::kSearchMenu ||
++               activeMenu == UI::MenuType::kAlignMenu;
++    }
++
++    bool IsGameMenuBlockingSceneStart()
++    {
++        const auto ui = RE::UI::GetSingleton();
++        if (!ui) {
++            return false;
++        }
++
++        // Direct menu-name checks are more reliable here than MENU_NAME constants.
++        if (ui->IsMenuOpen("BarterMenu")) return true;
++        if (ui->IsMenuOpen("Book Menu")) return true;
++        if (ui->IsMenuOpen("Console")) return true;
++        if (ui->IsMenuOpen("ContainerMenu")) return true;
++        if (ui->IsMenuOpen("Crafting Menu")) return true;
++        if (ui->IsMenuOpen("Dialogue Menu")) return true;
++        if (ui->IsMenuOpen("FavoritesMenu")) return true;
++        if (ui->IsMenuOpen("GiftMenu")) return true;
++        if (ui->IsMenuOpen("InventoryMenu")) return true;
++        if (ui->IsMenuOpen("Journal Menu")) return true;
++        if (ui->IsMenuOpen("Lockpicking Menu")) return true;
++        if (ui->IsMenuOpen("MagicMenu")) return true;
++        if (ui->IsMenuOpen("MapMenu")) return true;
++        if (ui->IsMenuOpen("MessageBoxMenu")) return true;
++        if (ui->IsMenuOpen("RaceSex Menu")) return true;
++        if (ui->IsMenuOpen("Sleep/Wait Menu")) return true;
++        if (ui->IsMenuOpen("StatsMenu")) return true;
++        if (ui->IsMenuOpen("Training Menu")) return true;
++        if (ui->IsMenuOpen("TweenMenu")) return true;
++
++        if (ui->GameIsPaused()) {
++            return true;
++        }
++
++        return false;
++    }
++}
++
+ namespace Events {
+     RE::BSEventNotifyControl EventListener::ProcessEvent(const SKSE::NiNodeUpdateEvent* a_event, RE::BSTEventSource<SKSE::NiNodeUpdateEvent>* a_eventSource) {
+         if (a_event->reference->Is(RE::Actor::FORMTYPE)) {
+@@ -78,27 +134,40 @@ namespace Events {
+             }
+ 
+             if (keyCode == MCM::MCMTable::keySceneStart()) {
+-                if (Threading::ThreadManager::GetSingleton()->playerThreadRunning()) {
+-                    if (bEvent->IsDown()) {
+-                        Threading::Thread* playerThread = Threading::ThreadManager::GetSingleton()->getPlayerThread();
+-                        Furniture::selectFurniture(playerThread->getActorCount(), playerThread->getCenter(), MCM::MCMTable::furnitureSearchDistance(), 96.0f, true, [playerThread](GameAPI::GameObject furniture) {
+-                            playerThread->changeFurniture(furniture, nullptr);
+-                        });
+-                    }
+-                } else {
+-                    if (bEvent->IsDown()) {
+-                        GameAPI::GameActor player = GameAPI::GameActor::getPlayer();
+-                        GameAPI::GameActor target = GameAPI::Game::getCrosshairActor();
+-                        if (target) {
+-                            Threading::ThreadStartParams params = {.actors = {player, target}};
++                // If OStim's own in-scene menu is active, do NOT trigger scene-start logic,
++                // but do allow the key to keep flowing so the normal Up navigation handler
++                // later in this function can still use it.
++                if (IsOStimMenuBlockingSceneStart()) {
++                    // intentionally fall through
++                }
++                // For normal game menus, fully block the scene-start key.
++                else if (IsGameMenuBlockingSceneStart()) {
++                    continue;
++                }
++                else {
++                    if (Threading::ThreadManager::GetSingleton()->playerThreadRunning()) {
++                        if (bEvent->IsDown()) {
++                            Threading::Thread* playerThread = Threading::ThreadManager::GetSingleton()->getPlayerThread();
++                            Furniture::selectFurniture(playerThread->getActorCount(), playerThread->getCenter(), MCM::MCMTable::furnitureSearchDistance(), 96.0f, true, [playerThread](GameAPI::GameObject furniture) {
++                                playerThread->changeFurniture(furniture, nullptr);
++                            });
++                        }
++                        continue;
++                    } else {
++                        if (bEvent->IsDown()) {
++                            GameAPI::GameActor player = GameAPI::GameActor::getPlayer();
++                            GameAPI::GameActor target = GameAPI::Game::getCrosshairActor();
++                            if (target) {
++                                Threading::ThreadStartParams params = {.actors = {player, target}};
++                                Threading::startThread(params);
++                            }
++                        } else if (bEvent->IsUp() && bEvent->HeldDuration() >= 2.0) {
++                            Threading::ThreadStartParams params = {.actors = {GameAPI::GameActor::getPlayer()}};
+                             Threading::startThread(params);
+                         }
+-                    } else if (bEvent->IsUp() && bEvent->HeldDuration() >= 2.0) {
+-                        Threading::ThreadStartParams params = {.actors = {GameAPI::GameActor::getPlayer()}};
+-                        Threading::startThread(params);
++                        continue;
+                     }
+                 }
+-                continue;
+             } else if (keyCode == MCM::MCMTable::keyNpcSceneStart()) {
+                 if (bEvent->IsDown()) {
+                     if (Threading::ThreadManager::GetSingleton()->playerThreadRunning()) {
+@@ -133,13 +202,18 @@ namespace Events {
+                 vm->DispatchStaticCall("OSKSE", "ShowBars", args, callback);
+             }
+ 
+-            if (keyCode == MCM::MCMTable::keyUp()) {
++            const int keyUp = ArrowOverride::GetEffectiveArrowKey(ArrowOverride::Up);
++            const int keyDown = ArrowOverride::GetEffectiveArrowKey(ArrowOverride::Down);
++            const int keyLeft = ArrowOverride::GetEffectiveArrowKey(ArrowOverride::Left);
++            const int keyRight = ArrowOverride::GetEffectiveArrowKey(ArrowOverride::Right);
++
++            if (keyCode == keyUp) {
+                 UI::UIState::GetSingleton()->HandleControl(UI::Controls::Up);
+-            } else if (keyCode == MCM::MCMTable::keyDown()) {
++            } else if (keyCode == keyDown) {
+                 UI::UIState::GetSingleton()->HandleControl(UI::Controls::Down);
+-            } else if (keyCode == MCM::MCMTable::keyLeft()) {
++            } else if (keyCode == keyLeft) {
+                 UI::UIState::GetSingleton()->HandleControl(UI::Controls::Left);
+-            } else if (keyCode == MCM::MCMTable::keyRight()) {
++            } else if (keyCode == keyRight) {
+                 UI::UIState::GetSingleton()->HandleControl(UI::Controls::Right);
+             } else if (keyCode == MCM::MCMTable::keyYes()) {
+                 UI::UIState::GetSingleton()->HandleControl(UI::Controls::Yes);
+diff --git a/skse/src/GameAPI/GameActor.h b/skse/src/GameAPI/GameActor.h
+index 991bd7a..b95101d 100644
+--- a/skse/src/GameAPI/GameActor.h
++++ b/skse/src/GameAPI/GameActor.h
+@@ -64,7 +64,20 @@ namespace GameAPI {
+ 
+         int getRelationshipRank(GameActor other) const;
+         inline bool isInCombat() const { return form->IsInCombat(); }
+-        inline bool isDead() const { return form->IsDead(); }
++        // NOTE: kDying is Bethesda's transitional "bleedout/downed" state, not death.
++        // Essential/protected actors (e.g. followers, quest NPCs) pass through kDying
++        // any time their health hits 0, then get restored to kAlive a moment later.
++        // Treating kDying as "dead" here made isDead() true for actors that are only
++        // temporarily downed, which silently kills anything that gates on isDead()
++        // (Thread::loop()'s per-tick kill check and ThreadStarter's eligibility check)
++        // and is NOT cleared by console `stopcombat`, since that only touches the
++        // combat controller, not life state. Only kDead is actual death.
++        inline bool isDead() const
++    {
++        const auto lifeState = form->GetLifeState();
++        return form->GetActorRuntimeData().boolBits.all(RE::Actor::BOOL_BITS::kDead) ||
++               lifeState == RE::ACTOR_LIFE_STATE::kDead;
++    }
+         inline bool isInSameCell(GameActor other) const {return form->parentCell == other.form->parentCell;}
+ 
+         inline int getItemCount(GameItem item) const { return GetItemCount(nullptr, 0, form, item.form); }
+diff --git a/skse/src/Papyrus/Papyrus.cpp b/skse/src/Papyrus/Papyrus.cpp
+index 115091b..61cb0c7 100644
+--- a/skse/src/Papyrus/Papyrus.cpp
++++ b/skse/src/Papyrus/Papyrus.cpp
+@@ -12,6 +12,7 @@
+ #include "Papyrus/PapyrusControl.h"
+ #include "Papyrus/PapyrusData.h"
+ #include "Papyrus/PapyrusEvent.h"
++#include "Papyrus/PapyrusExtendedControl.h"
+ #include "Papyrus/PapyrusFace.h"
+ #include "Papyrus/PapyrusFurniture.h"
+ #include "Papyrus/PapyrusIntUtil.h"
+@@ -47,6 +48,7 @@ namespace Papyrus {
+             papyrus->Register(PapyrusActorUtil::Bind);
+             papyrus->Register(PapyrusData::Bind);
+             papyrus->Register(PapyrusEvent::Bind);
++            papyrus->Register(PapyrusExtendedControl::Bind);
+             papyrus->Register(PapyrusFurniture::Bind);
+             papyrus->Register(PapyrusIntUtil::Bind);
+             papyrus->Register(PapyrusJson::Bind);
+diff --git a/skse/src/Papyrus/PapyrusControl.h b/skse/src/Papyrus/PapyrusControl.h
+index 59d2ccc..be1462c 100644
+--- a/skse/src/Papyrus/PapyrusControl.h
++++ b/skse/src/Papyrus/PapyrusControl.h
+@@ -11,7 +11,10 @@ namespace PapyrusControl {
+     }
+ 
+     void EndPlayerDialogue(RE::StaticFunctionTag*) {
+-        RE::PlayerCharacter::GetSingleton()->EndDialogue();
++        auto* player = RE::PlayerCharacter::GetSingleton();
++        if (player) {
++            player->StopCurrentDialogue();
++        }
+     }
+ 
+     bool Bind(VM* a_vm) {
+diff --git a/skse/src/Papyrus/PapyrusExtendedControl.h b/skse/src/Papyrus/PapyrusExtendedControl.h
+new file mode 100755
+index 0000000..8318f80
+--- /dev/null
++++ b/skse/src/Papyrus/PapyrusExtendedControl.h
+@@ -0,0 +1,58 @@
++#pragma once
++
++#include "Util/ArrowOverride.h"
++
++namespace PapyrusExtendedControl
++{
++    using VM = RE::BSScript::IVirtualMachine;
++
++    void SetArrowTakeoverEnabled(RE::StaticFunctionTag*, bool a_enabled)
++    {
++        ArrowOverride::SetEnabled(a_enabled);
++    }
++
++    bool GetArrowTakeoverEnabled(RE::StaticFunctionTag*)
++    {
++        return ArrowOverride::IsEnabled();
++    }
++
++    void SyncArrowKeysFromMCM(RE::StaticFunctionTag*)
++    {
++        ArrowOverride::SyncFromMCM();
++    }
++
++    void SetArrowKey(RE::StaticFunctionTag*, int a_direction, int a_key)
++    {
++        ArrowOverride::SetArrowKey(a_direction, a_key);
++    }
++
++    int GetArrowKey(RE::StaticFunctionTag*, int a_direction)
++    {
++        return ArrowOverride::GetArrowKey(a_direction);
++    }
++
++    int GetMCMArrowKey(RE::StaticFunctionTag*, int a_direction)
++    {
++        return ArrowOverride::GetMCMArrowKey(a_direction);
++    }
++
++    int GetLiveArrowKey(RE::StaticFunctionTag*, int a_direction)
++    {
++        return ArrowOverride::GetEffectiveArrowKey(a_direction);
++    }
++
++    bool Bind(VM* a_vm)
++    {
++        const auto obj = "OControlExt"sv;
++
++        BIND(SetArrowTakeoverEnabled);
++        BIND(GetArrowTakeoverEnabled);
++        BIND(SyncArrowKeysFromMCM);
++        BIND(SetArrowKey);
++        BIND(GetArrowKey);
++        BIND(GetMCMArrowKey);
++        BIND(GetLiveArrowKey);
++
++        return true;
++    }
++}
+\ No newline at end of file
+diff --git a/skse/src/UI/Align/AlignMenu.cpp b/skse/src/UI/Align/AlignMenu.cpp
+index 64a3686..6529da5 100644
+--- a/skse/src/UI/Align/AlignMenu.cpp
++++ b/skse/src/UI/Align/AlignMenu.cpp
+@@ -63,7 +63,11 @@ namespace UI::Align {
+     }
+ 
+     void AlignMenu::LoadCurrentAlignment() {
+-        currentActorInfo = UI::UIState::GetSingleton()->currentThread->getActorAlignment(selectedSlot);
++        auto* uiState = UI::UIState::GetSingleton();
++        if (!uiState || !uiState->currentThread || selectedSlot < 0) {
++            return;
++        }
++        currentActorInfo = uiState->currentThread->getActorAlignment(selectedSlot);
+     }
+ 
+     void AlignMenu::Hide() {
+@@ -104,10 +108,19 @@ namespace UI::Align {
+         }
+ 
+         QueueUITask([this]() {
++            auto* uiState = UI::UIState::GetSingleton();
++            if (!uiState || !uiState->currentThread) {
++                return;
++            }
++            auto* threadActor = uiState->currentThread->GetActor(selectedSlot);
++            if (!threadActor) {
++                return;
++            }
++
+             RE::GFxValue alignmentInfo;
+             GetAlignmentInfo(alignmentInfo);
+ 
+-            const RE::GFxValue actorName = RE::GFxValue{ UI::UIState::GetSingleton()->currentThread->GetActor(selectedSlot)->getActor().getName() };
++            const RE::GFxValue actorName = RE::GFxValue{ threadActor->getActor().getName() };
+             const RE::GFxValue actorSlot = selectedSlot;
+ 
+             auto gender = "*";
+@@ -206,8 +219,13 @@ namespace UI::Align {
+     }
+ 
+     void AlignMenu::ToggleActor() {
++        auto* uiState = UI::UIState::GetSingleton();
++        if (!uiState || !uiState->currentNode || uiState->currentNode->actors.empty()) {
++            return;
++        }
++
+         selectedSlot++;
+-        if (selectedSlot > UI::UIState::GetSingleton()->currentNode->actors.size() - 1) {
++        if (selectedSlot > static_cast<int>(uiState->currentNode->actors.size()) - 1) {
+             selectedSlot = 0;
+         }
+         SetActor(selectedSlot);
+@@ -245,7 +263,11 @@ namespace UI::Align {
+             *currentVal += actualIncrement;
+         else
+             *currentVal -= actualIncrement;
+-        UI::UIState::GetSingleton()->currentThread->updateActorAlignment(selectedSlot, currentActorInfo);
++        auto* uiState = UI::UIState::GetSingleton();
++        if (!uiState || !uiState->currentThread) {
++            return;
++        }
++        uiState->currentThread->updateActorAlignment(selectedSlot, currentActorInfo);
+ 
+         QueueUITask([this, currentVal, up]() {
+             RE::GFxValue alignmentInfo;
+diff --git a/skse/src/Util/ArrowOverride.cpp b/skse/src/Util/ArrowOverride.cpp
+new file mode 100755
+index 0000000..9f246b4
+--- /dev/null
++++ b/skse/src/Util/ArrowOverride.cpp
+@@ -0,0 +1,128 @@
++#include "Util/ArrowOverride.h"
++
++#include <array>
++#include <mutex>
++
++#include "MCM/MCMTable.h"
++
++namespace
++{
++    std::mutex g_arrowOverrideLock;
++    bool g_arrowOverrideEnabled = false;
++    bool g_arrowOverrideInitialized = false;
++    std::array<int, 4> g_arrowOverrideKeys{};
++
++    bool IsValidDirection(int a_direction)
++    {
++        return a_direction >= 0 && a_direction < 4;
++    }
++
++    int GetMCMArrowKeyUnlocked(int a_direction)
++    {
++        switch (a_direction) {
++        case ArrowOverride::Up:
++            return MCM::MCMTable::keyUp();
++        case ArrowOverride::Down:
++            return MCM::MCMTable::keyDown();
++        case ArrowOverride::Left:
++            return MCM::MCMTable::keyLeft();
++        case ArrowOverride::Right:
++            return MCM::MCMTable::keyRight();
++        default:
++            return -1;
++        }
++    }
++
++    void InitializeFromMCMIfNeededUnlocked()
++    {
++        if (g_arrowOverrideInitialized) {
++            return;
++        }
++
++        g_arrowOverrideKeys[ArrowOverride::Up] = MCM::MCMTable::keyUp();
++        g_arrowOverrideKeys[ArrowOverride::Down] = MCM::MCMTable::keyDown();
++        g_arrowOverrideKeys[ArrowOverride::Left] = MCM::MCMTable::keyLeft();
++        g_arrowOverrideKeys[ArrowOverride::Right] = MCM::MCMTable::keyRight();
++
++        g_arrowOverrideInitialized = true;
++    }
++}
++
++namespace ArrowOverride
++{
++    void SetEnabled(bool a_enabled)
++    {
++        std::scoped_lock lock(g_arrowOverrideLock);
++        InitializeFromMCMIfNeededUnlocked();
++        g_arrowOverrideEnabled = a_enabled;
++    }
++
++    bool IsEnabled()
++    {
++        std::scoped_lock lock(g_arrowOverrideLock);
++        return g_arrowOverrideEnabled;
++    }
++
++    void SyncFromMCM()
++    {
++        std::scoped_lock lock(g_arrowOverrideLock);
++
++        g_arrowOverrideKeys[Up] = MCM::MCMTable::keyUp();
++        g_arrowOverrideKeys[Down] = MCM::MCMTable::keyDown();
++        g_arrowOverrideKeys[Left] = MCM::MCMTable::keyLeft();
++        g_arrowOverrideKeys[Right] = MCM::MCMTable::keyRight();
++
++        g_arrowOverrideInitialized = true;
++    }
++
++    void SetArrowKey(int a_direction, int a_key)
++    {
++        std::scoped_lock lock(g_arrowOverrideLock);
++        InitializeFromMCMIfNeededUnlocked();
++
++        if (!IsValidDirection(a_direction)) {
++            return;
++        }
++
++        g_arrowOverrideKeys[a_direction] = a_key;
++    }
++
++    int GetArrowKey(int a_direction)
++    {
++        std::scoped_lock lock(g_arrowOverrideLock);
++        InitializeFromMCMIfNeededUnlocked();
++
++        if (!IsValidDirection(a_direction)) {
++            return -1;
++        }
++
++        return g_arrowOverrideKeys[a_direction];
++    }
++
++    int GetMCMArrowKey(int a_direction)
++    {
++        std::scoped_lock lock(g_arrowOverrideLock);
++
++        if (!IsValidDirection(a_direction)) {
++            return -1;
++        }
++
++        return GetMCMArrowKeyUnlocked(a_direction);
++    }
++
++    int GetEffectiveArrowKey(int a_direction)
++    {
++        std::scoped_lock lock(g_arrowOverrideLock);
++
++        if (!IsValidDirection(a_direction)) {
++            return -1;
++        }
++
++        if (!g_arrowOverrideEnabled) {
++            return GetMCMArrowKeyUnlocked(a_direction);
++        }
++
++        InitializeFromMCMIfNeededUnlocked();
++        return g_arrowOverrideKeys[a_direction];
++    }
++}
+\ No newline at end of file
+diff --git a/skse/src/Util/ArrowOverride.h b/skse/src/Util/ArrowOverride.h
+new file mode 100755
+index 0000000..b29e433
+--- /dev/null
++++ b/skse/src/Util/ArrowOverride.h
+@@ -0,0 +1,23 @@
++#pragma once
++
++namespace ArrowOverride
++{
++    enum Direction : int
++    {
++        Up = 0,
++        Down = 1,
++        Left = 2,
++        Right = 3
++    };
++
++    void SetEnabled(bool a_enabled);
++    bool IsEnabled();
++
++    void SyncFromMCM();
++
++    void SetArrowKey(int a_direction, int a_key);
++    int GetArrowKey(int a_direction);
++
++    int GetMCMArrowKey(int a_direction);
++    int GetEffectiveArrowKey(int a_direction);
++}
+\ No newline at end of file
+-- 
+2.43.0
+

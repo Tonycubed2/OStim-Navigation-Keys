@@ -1,0 +1,103 @@
+name: Upload to Nexus Mods
+
+# Manual release: Actions tab -> "Upload to Nexus Mods" -> Run workflow.
+# Nothing is built here. The zip is the one Tony built on his PC, committed as
+# dist/OStimNavigationKeys-<version>.zip. This workflow:
+#   1. checks the zip holds the DLL and the GPL text,
+#   2. creates the GitHub release v<version> with the zip attached, unless it exists,
+#   3. uploads the zip to Nexus as a new version of the Part 2 file (the OStim DLL), with the changelog.
+#
+# Needs, in the "nexus" environment (Settings -> Environments -> nexus):
+#   secret   NEXUSMODS_API_KEY  - personal API key from nexusmods.com/settings/api-keys
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "OStim version (e.g. 7.5.2a): uploads dist/OStimNavigationKeys-<version>.zip, release tag v<version>"
+        required: true
+      changelog:
+        description: "Changelog text (plain text; use ' | ' to separate lines)"
+        required: false
+        default: ""
+      display_name:
+        description: "File name shown on Nexus"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    environment: nexus
+    steps:
+      - name: Check settings
+        env:
+          HAS_KEY: ${{ secrets.NEXUSMODS_API_KEY != '' }}
+        run: |
+          if [ "$HAS_KEY" != "true" ]; then echo "::error::Secret NEXUSMODS_API_KEY is missing in the nexus environment"; exit 1; fi
+
+      - name: Check out main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Make sure the zip is there and complete
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          zip="dist/OStimNavigationKeys-$VERSION.zip"
+          if [ ! -f "$zip" ]; then echo "::error::$zip is not in the repository"; exit 1; fi
+          unzip -l "$zip"
+          for f in Data/SKSE/plugins/OStim.dll OStim_GPL-3.0.txt; do
+            if ! unzip -l "$zip" "$f" > /dev/null; then echo "::error::MISSING $f in $zip - not uploading"; exit 1; fi
+          done
+          cp "$zip" OStimNavigationKeys.zip
+
+      - name: Work out the Nexus file name
+        id: name
+        env:
+          VERSION: ${{ inputs.version }}
+          NAME: ${{ inputs.display_name }}
+        run: |
+          if [ -z "$NAME" ]; then NAME="$VERSION dll - for Part 2"; fi
+          echo "value=$NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Format changelog
+        id: log
+        env:
+          TEXT: ${{ inputs.changelog }}
+        run: |
+          {
+            echo "text<<CHANGELOG_EOF"
+            printf '%s\n' "$TEXT" | sed 's/ | /\n/g'
+            echo "CHANGELOG_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Create the GitHub release (source tag for the GPL notice)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          NOTES: ${{ steps.log.outputs.text }}
+        run: |
+          tag="v$VERSION"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            echo "Release $tag already exists, leaving it as it is"
+          else
+            printf '%s\n' "${NOTES:-OSTIM Navigation Keys DLL for OStim $VERSION}" > notes.txt
+            gh release create "$tag" "dist/OStimNavigationKeys-$VERSION.zip" --target "$GITHUB_SHA" --title "OSTIM Navigation Keys DLL for OStim $VERSION" --notes-file notes.txt
+          fi
+
+      - name: Upload to Nexus Mods
+        uses: Nexus-Mods/upload-action@main
+        with:
+          api_key: ${{ secrets.NEXUSMODS_API_KEY }}
+          file_id: '7470773'
+          filename: OStimNavigationKeys.zip
+          display_name: ${{ steps.name.outputs.value }}
+          version: ${{ inputs.version }}
+          mod_id: '7318624447051'
+          changelog: ${{ steps.log.outputs.text }}
+          update_mod_version: false

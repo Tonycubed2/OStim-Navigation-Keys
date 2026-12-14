@@ -21,3 +21,14 @@ All changes are in `OStimNavKeys.patch`, applied on top of the official 7.5.2a s
 ## License
 
 OStim is licensed under the GNU GPL v3 (see `LICENSE`). This modified version is under the same license, and this repository is its source.
+
+<!-- gpl-notice -->
+## License and copyright
+
+OSTIM Navigation Keys is OStim Standalone by VersuchDrei (GPL-3.0, github.com/VersuchDrei/OStimNG) with changes; the original code is Copyright (C) VersuchDrei and the OStim contributors, changes Copyright (C) 2026 tonycubed2.
+
+OSTIM Navigation Keys is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.
+
+It is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details: `LICENSE` in this repository, or https://www.gnu.org/licenses/gpl-3.0.html.
+
+It is built with CommonLibSSE NG, which is licensed under GPL-3.0-or-later WITH the Modding Exception AND the GPL-3.0 Linking Exception (with Corresponding Source), so the plugin is distributed under GPL-3.0. Its complete source code is this repository: https://github.com/Tonycubed2/OStim-Navigation-Keys
